@@ -1,7 +1,7 @@
 // Create a catalog in the Unity Catalog metastore using the external location created
 resource "databricks_catalog" "this" {
   # Name of the catalog to create
-  name = var.databricks_calalog
+  name = var.databricks_catalog
 
   # Use the Databricks provider configured for workspace-level operations
   provider = databricks.workspace
