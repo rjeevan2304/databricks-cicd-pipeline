@@ -1,5 +1,5 @@
 # CI for dev branches: runs on every pull request into test.
-# Quick checks that need no Azure login. The Terraform plan runs later, inside the
+# Quick checks that need no Azure login, plus a check that the branch is named dev/<name>.
 # test and prod deployments.
 name: CI - dev checks
 
@@ -46,3 +46,17 @@ jobs:
       - name: Validate
         working-directory: ${{ env.TF_DIR }}
         run: terraform validate -no-color
+
+  branch-name:
+    name: branch-name
+    runs-on: ubuntu-latest
+    steps:
+      - name: Branch must start with dev/
+        env:
+          HEAD: ${{ github.head_ref }}
+        run: |
+          if [[ "$HEAD" != dev/* ]]; then
+            echo "::error::Pull requests into test must come from a dev/<name> branch (this one is '$HEAD')."
+            exit 1
+          fi
+          echo "OK: $HEAD"
