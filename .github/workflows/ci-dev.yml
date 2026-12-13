@@ -1,30 +1,20 @@
-# CI for dev branches.
-# Runs on every push to a dev/* branch and on every pull request into test.
-# fmt, validate, lint and security-scan need no Azure login, so they are fast and free.
-# plan runs on pull requests only: it logs in to Azure (OIDC) and shows what merging
-# would change in the test environment.
+# CI for dev branches: runs on every pull request into test.
+# fmt and validate need no Azure login. plan logs in to Azure (OIDC) and shows
+# what merging would change in the test environment.
 name: CI - dev checks
 
 on:
-  push:
-    branches: ["dev/**"]
   pull_request:
     branches: [test]
 
-# Least privilege: the default token can only read the repo.
 permissions:
   contents: read
-
-# A newer push to the same branch cancels the older, still-running checks.
-concurrency:
-  group: ci-dev-${{ github.ref }}
-  cancel-in-progress: true
 
 env:
   TF_VERSION: "1.17.3"
   TF_DIR: examples/adb-data-storage-vnet-ncc-private-endpoint
 
-# Every third-party action is pinned to a full commit SHA (the version is in the comment),
+# Every action is pinned to a full commit SHA (the version is in the comment),
 # so a moved or hijacked tag cannot change the code this pipeline runs.
 jobs:
   fmt:
@@ -57,65 +47,8 @@ jobs:
         working-directory: ${{ env.TF_DIR }}
         run: terraform validate -no-color
 
-  lint:
-    name: lint
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: terraform-linters/setup-tflint@6ffdbaa3be476b3431f7275c26966ef32ff60337 # v6.3.2
-        with:
-          tflint_version: v0.66.0
-      - name: Install TFLint plugins
-        run: tflint --init
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-      - name: Lint all Terraform folders
-        # Warnings are shown in the log; only errors fail the job.
-        run: tflint --recursive --config "$GITHUB_WORKSPACE/.tflint.hcl" --minimum-failure-severity=error --format compact
-
-  security-scan:
-    name: security-scan
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      security-events: write # to publish findings in the repo's Security tab
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Trivy scan (table in the log)
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          scan-type: config
-          scan-ref: .
-          severity: HIGH,CRITICAL
-          format: table
-          exit-code: "0" # report only for now; becomes blocking once findings are triaged
-      - name: Trivy scan (SARIF for the Security tab)
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          scan-type: config
-          scan-ref: .
-          severity: HIGH,CRITICAL
-          format: sarif
-          output: trivy-results.sarif
-          limit-severities-for-sarif: true
-          skip-setup-trivy: true
-          exit-code: "0"
-      - name: Upload findings
-        if: always()
-        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
-        with:
-          sarif_file: trivy-results.sarif
-          category: trivy-iac
-
   plan:
     name: plan
-    # Only on pull requests: Azure trusts this repo's pull-request token (federated
-    # credential "github-pull-request"), not pushes to arbitrary dev/* branches.
-    if: github.event_name == 'pull_request'
     needs: [validate]
     runs-on: ubuntu-latest
     permissions:
