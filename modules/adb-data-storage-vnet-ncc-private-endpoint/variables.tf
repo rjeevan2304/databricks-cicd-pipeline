@@ -125,7 +125,6 @@ variable "data_storage_account_rg" {
 variable "data_storage_account" {
   description = "ADLS Storage account Name"
   type        = string
-  default     = ""
 }
 
 # Variable for the list of allowed IP addresses for the storage account
