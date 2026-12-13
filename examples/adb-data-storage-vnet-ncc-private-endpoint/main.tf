@@ -19,7 +19,7 @@ module "adb-data-storage-vnet-ncc-private-endpoint" {
   data_storage_account_rg               = var.data_storage_account_rg
   data_storage_account                  = var.data_storage_account
   storage_account_allowed_ips           = var.storage_account_allowed_ips
-  databricks_calalog                    = var.databricks_calalog
+  databricks_catalog                    = var.databricks_catalog
   principal_name                        = var.principal_name
   catalog_privileges                    = var.catalog_privileges
   tags                                  = var.tags
