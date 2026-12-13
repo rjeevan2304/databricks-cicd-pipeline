@@ -1,0 +1,157 @@
+# Deploys to the test environment whenever something is merged into the test branch,
+# verifies the result, then opens (or updates) the pull request from test into prod.
+name: CD - test
+
+on:
+  push:
+    branches: [test]
+  workflow_dispatch: # lets you re-run a deployment by hand from the Actions tab
+
+permissions:
+  contents: read
+
+# Only one deployment to test at a time, and never cancel one halfway through.
+concurrency:
+  group: deploy-test
+  cancel-in-progress: false
+
+env:
+  TF_VERSION: "1.17.3"
+  TF_DIR: examples/adb-data-storage-vnet-ncc-private-endpoint
+  TF_VARS: envs/test.tfvars
+  TF_STATE_KEY: test.tfstate
+
+jobs:
+  deploy:
+    name: deploy
+    runs-on: ubuntu-latest
+    environment: test # Azure trusts the "environment:test" token; only the test branch may use it
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      TF_VAR_azure_subscription_id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      TF_VAR_databricks_account_id: ${{ secrets.DATABRICKS_ACCOUNT_ID }}
+      TF_VAR_principal_name: ${{ secrets.DATABRICKS_ADMIN_PRINCIPAL }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - name: Init (test state)
+        working-directory: ${{ env.TF_DIR }}
+        run: >-
+          terraform init -input=false
+          -backend-config="resource_group_name=${{ vars.TFSTATE_RESOURCE_GROUP }}"
+          -backend-config="storage_account_name=${{ vars.TFSTATE_STORAGE_ACCOUNT }}"
+          -backend-config="container_name=${{ vars.TFSTATE_CONTAINER }}"
+          -backend-config="key=${{ env.TF_STATE_KEY }}"
+          -backend-config="use_azuread_auth=true"
+      - name: Plan
+        working-directory: ${{ env.TF_DIR }}
+        run: >-
+          terraform plan -input=false -no-color
+          -var-file="$GITHUB_WORKSPACE/$TF_VARS"
+          -out=tfplan
+      - name: Plan summary
+        working-directory: ${{ env.TF_DIR }}
+        run: |
+          {
+            echo "### Deploying to **test** (commit \`${GITHUB_SHA::7}\`)"
+            echo '```'
+            terraform show -no-color tfplan | grep -E '^(Plan:|No changes)' || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Apply exactly that plan
+        working-directory: ${{ env.TF_DIR }}
+        run: terraform apply -input=false -no-color tfplan
+
+  verify:
+    name: verify
+    needs: [deploy]
+    runs-on: ubuntu-latest
+    environment: test
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      TF_VAR_azure_subscription_id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      TF_VAR_databricks_account_id: ${{ secrets.DATABRICKS_ACCOUNT_ID }}
+      TF_VAR_principal_name: ${{ secrets.DATABRICKS_ADMIN_PRINCIPAL }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - name: Init (test state)
+        working-directory: ${{ env.TF_DIR }}
+        run: >-
+          terraform init -input=false
+          -backend-config="resource_group_name=${{ vars.TFSTATE_RESOURCE_GROUP }}"
+          -backend-config="storage_account_name=${{ vars.TFSTATE_STORAGE_ACCOUNT }}"
+          -backend-config="container_name=${{ vars.TFSTATE_CONTAINER }}"
+          -backend-config="key=${{ env.TF_STATE_KEY }}"
+          -backend-config="use_azuread_auth=true"
+      - name: No drift (a second plan must show no changes)
+        working-directory: ${{ env.TF_DIR }}
+        run: |
+          set +e
+          terraform plan -input=false -no-color -detailed-exitcode \
+            -var-file="$GITHUB_WORKSPACE/$TF_VARS" > drift.txt
+          code=$?
+          set -e
+          if [ "$code" -eq 0 ]; then
+            echo "No changes: the deployment matches the code."
+          elif [ "$code" -eq 2 ]; then
+            echo "::error::Drift: right after the deploy, Terraform still wants to change something."
+            grep -E '^  # |^Plan:' drift.txt || true
+            exit 1
+          else
+            cat drift.txt
+            exit "$code"
+          fi
+      - name: Azure login (OIDC)
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Infrastructure tests
+        run: bash tests/verify-infra.sh "$TF_VARS"
+
+  promote:
+    name: open prod pull request
+    needs: [verify]
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Open the test → prod pull request (or note that one is open)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          existing=$(gh pr list --base prod --head test --state open --json number --jq '.[0].number')
+          if [ -n "$existing" ]; then
+            echo "Pull request #$existing is already open and now includes commit ${GITHUB_SHA::7}." >> "$GITHUB_STEP_SUMMARY"
+          else
+            gh pr create --base prod --head test \
+              --title "Promote test to prod" \
+              --body "Opened automatically: commit ${GITHUB_SHA} was deployed to **test** and passed verification. Merge with **Create a merge commit**."
+          fi
