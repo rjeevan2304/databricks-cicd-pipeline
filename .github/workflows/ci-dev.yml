@@ -1,133 +1,40 @@
-# CI for dev branches.
-# Runs on every push to a dev/* branch and on every pull request into test.
-# fmt, validate, lint and security-scan need no Azure login, so they are fast and free.
-# plan runs on pull requests only: it logs in to Azure (OIDC) and shows what merging
-# would change in the test environment.
-name: CI - dev checks
+# Deploys to the test environment whenever something is merged into the test branch,
+# verifies the result, then opens (or updates) the pull request from test into prod.
+name: CD - test
 
 on:
   push:
-    branches: ["dev/**"]
-  pull_request:
     branches: [test]
+  workflow_dispatch: # lets you re-run a deployment by hand from the Actions tab
 
-# Least privilege: the default token can only read the repo.
 permissions:
   contents: read
 
-# A newer push to the same branch cancels the older, still-running checks.
+# Only one deployment to test at a time, and never cancel one halfway through.
 concurrency:
-  group: ci-dev-${{ github.ref }}
-  cancel-in-progress: true
+  group: deploy-test
+  cancel-in-progress: false
 
 env:
   TF_VERSION: "1.17.3"
   TF_DIR: examples/adb-data-storage-vnet-ncc-private-endpoint
+  TF_VARS: envs/test.tfvars
+  TF_STATE_KEY: test.tfstate
 
-# Every third-party action is pinned to a full commit SHA (the version is in the comment),
-# so a moved or hijacked tag cannot change the code this pipeline runs.
 jobs:
-  fmt:
-    name: fmt
+  deploy:
+    name: deploy
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
-        with:
-          terraform_version: ${{ env.TF_VERSION }}
-      - name: Check formatting
-        run: terraform fmt -check -recursive -diff
-
-  validate:
-    name: validate
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
-        with:
-          terraform_version: ${{ env.TF_VERSION }}
-      - name: Init (no backend, no Azure login)
-        working-directory: ${{ env.TF_DIR }}
-        run: terraform init -backend=false -input=false
-      - name: Validate
-        working-directory: ${{ env.TF_DIR }}
-        run: terraform validate -no-color
-
-  lint:
-    name: lint
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: terraform-linters/setup-tflint@6ffdbaa3be476b3431f7275c26966ef32ff60337 # v6.3.2
-        with:
-          tflint_version: v0.66.0
-      - name: Install TFLint plugins
-        run: tflint --init
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-      - name: Lint all Terraform folders
-        # Warnings are shown in the log; only errors fail the job.
-        run: tflint --recursive --config "$GITHUB_WORKSPACE/.tflint.hcl" --minimum-failure-severity=error --format compact
-
-  security-scan:
-    name: security-scan
-    runs-on: ubuntu-latest
+    environment: test # Azure trusts the "environment:test" token; only the test branch may use it
+    timeout-minutes: 90
     permissions:
       contents: read
-      security-events: write # to publish findings in the repo's Security tab
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Trivy scan (table in the log)
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          scan-type: config
-          scan-ref: .
-          severity: HIGH,CRITICAL
-          format: table
-          exit-code: "0" # report only for now; becomes blocking once findings are triaged
-      - name: Trivy scan (SARIF for the Security tab)
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          scan-type: config
-          scan-ref: .
-          severity: HIGH,CRITICAL
-          format: sarif
-          output: trivy-results.sarif
-          limit-severities-for-sarif: true
-          skip-setup-trivy: true
-          exit-code: "0"
-      - name: Upload findings
-        if: always()
-        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
-        with:
-          sarif_file: trivy-results.sarif
-          category: trivy-iac
-
-  plan:
-    name: plan
-    # Only on pull requests: Azure trusts this repo's pull-request token (federated
-    # credential "github-pull-request"), not pushes to arbitrary dev/* branches.
-    if: github.event_name == 'pull_request'
-    needs: [validate]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write # lets the job request a GitHub OIDC token to log in to Azure
+      id-token: write
     env:
-      # Azure login for azurerm, azapi, the backend and Databricks (OIDC, no password)
       ARM_USE_OIDC: "true"
       ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
       ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
       ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-      # Values kept out of the public tfvars files
       TF_VAR_azure_subscription_id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
       TF_VAR_databricks_account_id: ${{ secrets.DATABRICKS_ACCOUNT_ID }}
       TF_VAR_principal_name: ${{ secrets.DATABRICKS_ADMIN_PRINCIPAL }}
@@ -146,21 +53,105 @@ jobs:
           -backend-config="resource_group_name=${{ vars.TFSTATE_RESOURCE_GROUP }}"
           -backend-config="storage_account_name=${{ vars.TFSTATE_STORAGE_ACCOUNT }}"
           -backend-config="container_name=${{ vars.TFSTATE_CONTAINER }}"
-          -backend-config="key=test.tfstate"
+          -backend-config="key=${{ env.TF_STATE_KEY }}"
           -backend-config="use_azuread_auth=true"
-      - name: Plan against test
+      - name: Plan
         working-directory: ${{ env.TF_DIR }}
-        # -lock=false: a plan only reads the state, so several pull requests can plan at once
         run: >-
-          terraform plan -input=false -lock=false -no-color
-          -var-file="$GITHUB_WORKSPACE/envs/test.tfvars"
+          terraform plan -input=false -no-color
+          -var-file="$GITHUB_WORKSPACE/$TF_VARS"
           -out=tfplan
       - name: Plan summary
         working-directory: ${{ env.TF_DIR }}
         run: |
           {
-            echo "### Terraform plan against **test**"
+            echo "### Deploying to **test** (commit \`${GITHUB_SHA::7}\`)"
             echo '```'
             terraform show -no-color tfplan | grep -E '^(Plan:|No changes)' || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Apply exactly that plan
+        working-directory: ${{ env.TF_DIR }}
+        run: terraform apply -input=false -no-color tfplan
+
+  verify:
+    name: verify
+    needs: [deploy]
+    runs-on: ubuntu-latest
+    environment: test
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      TF_VAR_azure_subscription_id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      TF_VAR_databricks_account_id: ${{ secrets.DATABRICKS_ACCOUNT_ID }}
+      TF_VAR_principal_name: ${{ secrets.DATABRICKS_ADMIN_PRINCIPAL }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - name: Init (test state)
+        working-directory: ${{ env.TF_DIR }}
+        run: >-
+          terraform init -input=false
+          -backend-config="resource_group_name=${{ vars.TFSTATE_RESOURCE_GROUP }}"
+          -backend-config="storage_account_name=${{ vars.TFSTATE_STORAGE_ACCOUNT }}"
+          -backend-config="container_name=${{ vars.TFSTATE_CONTAINER }}"
+          -backend-config="key=${{ env.TF_STATE_KEY }}"
+          -backend-config="use_azuread_auth=true"
+      - name: No drift (a second plan must show no changes)
+        working-directory: ${{ env.TF_DIR }}
+        run: |
+          set +e
+          terraform plan -input=false -no-color -detailed-exitcode \
+            -var-file="$GITHUB_WORKSPACE/$TF_VARS" > drift.txt
+          code=$?
+          set -e
+          if [ "$code" -eq 0 ]; then
+            echo "No changes: the deployment matches the code."
+          elif [ "$code" -eq 2 ]; then
+            echo "::error::Drift: right after the deploy, Terraform still wants to change something."
+            grep -E '^  # |^Plan:' drift.txt || true
+            exit 1
+          else
+            cat drift.txt
+            exit "$code"
+          fi
+      - name: Azure login (OIDC)
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Infrastructure tests
+        run: bash tests/verify-infra.sh "$TF_VARS"
+
+  promote:
+    name: open prod pull request
+    needs: [verify]
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Open the test → prod pull request (or note that one is open)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          existing=$(gh pr list --base prod --head test --state open --json number --jq '.[0].number')
+          if [ -n "$existing" ]; then
+            echo "Pull request #$existing is already open and now includes commit ${GITHUB_SHA::7}." >> "$GITHUB_STEP_SUMMARY"
+          else
+            gh pr create --base prod --head test \
+              --title "Promote test to prod" \
+              --body "Opened automatically: commit ${GITHUB_SHA} was deployed to **test** and passed verification. Merge with **Create a merge commit**."
+          fi
